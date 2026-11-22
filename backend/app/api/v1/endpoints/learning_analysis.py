@@ -115,6 +115,23 @@ async def student_report(
         _raise(exc)
 
 
+@router.post("/students/{student_id}/diagnose")
+async def diagnose_student(
+    student_id: int,
+    db: deps.SessionDep,
+    subject_id: int = Query(...),
+    current_user: models.User = Depends(deps.get_current_active_user),
+) -> Any:
+    """User-triggered DeepSeek diagnosis; never persisted."""
+    _authorize(current_user, subject_id)
+    try:
+        return await service.diagnose_student(
+            db, subject_id=subject_id, student_id=student_id
+        )
+    except service.LearningError as exc:
+        _raise(exc)
+
+
 @router.post("/attempts")
 async def create_attempt(
     payload: AttemptCreate,
@@ -220,6 +237,7 @@ async def recommendations(
     question_ids: list[int] = Query(default=[]),
     include_unpublished: bool = False,
     exclude_practiced: bool = True,
+    use_ai_diagnosis: bool = False,
     current_user: models.User = Depends(deps.get_current_active_user),
 ) -> Any:
     _authorize(current_user, subject_id)
@@ -235,6 +253,7 @@ async def recommendations(
             limit=limit,
             include_unpublished=include_unpublished,
             exclude_practiced=exclude_practiced,
+            use_ai_diagnosis=use_ai_diagnosis,
         )
     except service.LearningError as exc:
         _raise(exc)
@@ -426,3 +445,36 @@ async def list_imports(
 ) -> Any:
     _authorize(current_user, subject_id)
     return await service.list_import_batches(db, subject_id=subject_id, limit=limit)
+
+
+@router.get("/sessions/{session_id}/feedback")
+async def get_session_feedback(
+    session_id: int,
+    db: deps.SessionDep,
+    subject_id: int = Query(...),
+    current_user: models.User = Depends(deps.get_current_active_user),
+) -> Any:
+    _authorize(current_user, subject_id)
+    try:
+        return await service.session_feedback(
+            db, subject_id=subject_id, session_id=session_id
+        )
+    except service.LearningError as exc:
+        _raise(exc)
+
+
+@router.get("/students/{student_id}/feedback")
+async def get_student_feedback(
+    student_id: int,
+    db: deps.SessionDep,
+    subject_id: int = Query(...),
+    days: int = Query(30, ge=1, le=365),
+    current_user: models.User = Depends(deps.get_current_active_user),
+) -> Any:
+    _authorize(current_user, subject_id)
+    try:
+        return await service.recommendation_feedback(
+            db, subject_id=subject_id, student_id=student_id, days=days
+        )
+    except service.LearningError as exc:
+        _raise(exc)

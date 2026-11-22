@@ -386,3 +386,351 @@ async def test_recommendation_includes_question_payload(db_session):
     assert item["knowledge_points"] == [{"id": kp1.id, "name": "一元二次方程"}]
     assert item["thinking"]["type"] == "doc"
     assert item["analysis"]["type"] == "doc"
+
+
+async def test_stage1_window_trend_confidence_and_risk(db_session):
+    from datetime import datetime, timedelta
+
+    subject, kp1, _, question = await _seed(db_session)
+    student = await service.create_student(
+        db_session, subject_id=subject.id, name="窗口测试", grade=9, user_id=None
+    )
+    now = datetime.utcnow()
+    # previous window: 3 wrong; recent window: 3 correct
+    for offset in (45, 44, 43):
+        await service.create_attempt(
+            db_session, subject_id=subject.id, student_id=student["id"], question_id=question.id,
+            result="wrong", answered_at=(now - timedelta(days=offset)).isoformat(),
+        )
+    for offset in (3, 2, 1):
+        await service.create_attempt(
+            db_session, subject_id=subject.id, student_id=student["id"], question_id=question.id,
+            result="correct", answered_at=(now - timedelta(days=offset)).isoformat(),
+        )
+    mastery = await service.compute_mastery(db_session, subject_id=subject.id, student_id=student["id"])
+    entry = mastery["knowledge_points"][0]
+    assert mastery["window_days"] == 30
+    assert entry["attempts"] == 6
+    assert entry["recent_attempts"] == 3
+    assert entry["recent_score"] == 1.0
+    assert entry["previous_score"] == 0.0
+    assert entry["trend"] == "improving"
+    assert entry["confidence"] == "medium"
+    assert entry["consecutive_wrong"] == 0
+    assert entry["risk"] is False
+    assert entry["last_attempt_at"] is not None
+    types = await service.compute_type_mastery(db_session, subject_id=subject.id, student_id=student["id"])
+    assert types[0]["recent_attempts"] == 3
+    assert types[0]["trend"] == "improving"
+
+
+async def test_stage1_insufficient_sample_and_consecutive_risk(db_session):
+    from datetime import datetime, timedelta
+
+    subject, kp1, kp2, question = await _seed(db_session)
+    student = await service.create_student(
+        db_session, subject_id=subject.id, name="风险测试", grade=9, user_id=None
+    )
+    now = datetime.utcnow()
+    await service.create_attempt(
+        db_session, subject_id=subject.id, student_id=student["id"], question_id=question.id,
+        result="wrong", answered_at=(now - timedelta(days=2)).isoformat(),
+    )
+    await service.create_attempt(
+        db_session, subject_id=subject.id, student_id=student["id"], question_id=question.id,
+        result="wrong", answered_at=(now - timedelta(days=1)).isoformat(),
+    )
+    mastery = await service.compute_mastery(db_session, subject_id=subject.id, student_id=student["id"])
+    entry = mastery["knowledge_points"][0]
+    assert entry["attempts"] == 2
+    assert entry["confidence"] == "insufficient"
+    assert entry["trend"] == "unknown"
+    assert entry["consecutive_wrong"] == 2
+    assert entry["risk"] is True
+
+
+async def test_ai_diagnosis_structured_and_not_persisted(db_session, monkeypatch):
+    subject, kp1, _, question = await _seed(db_session)
+    student = await service.create_student(
+        db_session, subject_id=subject.id, name="诊断学生", grade=9, user_id=None
+    )
+    await service.create_attempt(
+        db_session, subject_id=subject.id, student_id=student["id"], question_id=question.id,
+        result="wrong", error_reasons=["计算错误"],
+    )
+    await service.create_attempt(
+        db_session, subject_id=subject.id, student_id=student["id"], question_id=question.id,
+        result="wrong", error_reasons=["思路错误"],
+    )
+    await service.create_attempt(
+        db_session, subject_id=subject.id, student_id=student["id"], question_id=question.id,
+        result="wrong", error_reasons=["概念不清"],
+    )
+
+    async def fake_resolve(db, is_vision=False):
+        return "openai", {"API_KEY": "x", "MODEL_NAME": "deepseek-flash"}
+
+    class FakeProvider:
+        async def chat_stream(self, messages, config, tools=None):
+            payload = {
+                "summary": "先补基础",
+                "insufficient_data": False,
+                "confidence": 0.8,
+                "weak_knowledge_points": [
+                    {"id": kp1.id, "name": kp1.name, "reason": "连续错误", "confidence": 0.9, "evidence": "2次错误"}
+                ],
+                "prerequisite_gaps": [],
+                "error_patterns": [{"pattern": "计算错误", "evidence": "错题记录"}],
+                "recommended_stage": 1,
+                "recommended_difficulty": [1, 2],
+                "training_goal": "基础补弱",
+                "suggestions": ["先复习概念", "再做基础题"],
+            }
+            yield "```json\n" + __import__("json").dumps(payload, ensure_ascii=False) + "\n```"
+
+    monkeypatch.setattr("app.services.importing.provider_config.resolve_active_provider", fake_resolve)
+    monkeypatch.setattr("app.services.ai_provider.get_ai_provider", lambda name: FakeProvider())
+    before = (await db_session.execute(select(func.count()).select_from(LearningAttempt))).scalar_one()
+    result = await service.diagnose_student(db_session, subject_id=subject.id, student_id=student["id"])
+    after = (await db_session.execute(select(func.count()).select_from(LearningAttempt))).scalar_one()
+    assert result["available"] is True
+    assert result["provider"] == "openai"
+    assert result["model"] == "deepseek-flash"
+    assert result["diagnosis"]["weak_knowledge_points"][0]["id"] == kp1.id
+    assert result["diagnosis"]["recommended_stage"] == 1
+    assert result["diagnosis"]["recommended_difficulty"] == [1, 2]
+    assert before == after
+
+
+async def test_ai_diagnosis_filters_unknown_knowledge_point(db_session, monkeypatch):
+    subject, kp1, _, question = await _seed(db_session)
+    student = await service.create_student(
+        db_session, subject_id=subject.id, name="越界诊断", grade=9, user_id=None
+    )
+    await service.create_attempt(
+        db_session, subject_id=subject.id, student_id=student["id"], question_id=question.id,
+        result="wrong", error_reasons=["计算错误"],
+    )
+
+    async def fake_resolve(db, is_vision=False):
+        return "openai", {"API_KEY": "x", "MODEL_NAME": "m"}
+
+    class FakeProvider:
+        async def chat_stream(self, messages, config, tools=None):
+            yield __import__("json").dumps({
+                "weak_knowledge_points": [{"id": 999999, "name": "不存在", "reason": "x"}],
+                "recommended_stage": 3,
+                "recommended_difficulty": [3, 4],
+            })
+
+    monkeypatch.setattr("app.services.importing.provider_config.resolve_active_provider", fake_resolve)
+    monkeypatch.setattr("app.services.ai_provider.get_ai_provider", lambda name: FakeProvider())
+    result = await service.diagnose_student(db_session, subject_id=subject.id, student_id=student["id"])
+    assert result["diagnosis"]["weak_knowledge_points"] == []
+    assert any("不在候选范围" in item for item in result["diagnosis"]["warnings"])
+
+
+async def test_ai_diagnosis_failure_falls_back_without_writes(db_session, monkeypatch):
+    subject, _, _, _ = await _seed(db_session)
+    student = await service.create_student(
+        db_session, subject_id=subject.id, name="失败诊断", grade=9, user_id=None
+    )
+
+    async def fake_resolve(db, is_vision=False):
+        return "openai", {"API_KEY": "x", "MODEL_NAME": "m"}
+
+    class FakeProvider:
+        async def chat_stream(self, messages, config, tools=None):
+            raise TimeoutError("timeout")
+            yield ""
+
+    monkeypatch.setattr("app.services.importing.provider_config.resolve_active_provider", fake_resolve)
+    monkeypatch.setattr("app.services.ai_provider.get_ai_provider", lambda name: FakeProvider())
+    with pytest.raises(service.LearningError) as exc:
+        await service.diagnose_student(db_session, subject_id=subject.id, student_id=student["id"])
+    assert exc.value.status_code == 503
+    assert "规则推荐仍可正常使用" in str(exc.value)
+
+
+async def test_ai_diagnosis_requires_active_model(db_session, monkeypatch):
+    subject, _, _, _ = await _seed(db_session)
+    student = await service.create_student(
+        db_session, subject_id=subject.id, name="无模型", grade=9, user_id=None
+    )
+
+    async def no_provider(db, is_vision=False):
+        return None, {}
+
+    monkeypatch.setattr("app.services.importing.provider_config.resolve_active_provider", no_provider)
+    with pytest.raises(service.LearningError) as exc:
+        await service.diagnose_student(db_session, subject_id=subject.id, student_id=student["id"])
+    assert exc.value.status_code == 503
+
+
+async def test_recommendation_ai_diagnosis_weighting_and_goal(db_session, monkeypatch):
+    subject, kp1, kp2, question = await _seed(db_session)
+    other = Question(
+        content='{"type":"doc","content":[]}',
+        q_type=QuestionType.SINGLE_CHOICE,
+        status="published",
+        difficulty=3,
+        subject_id=subject.id,
+    )
+    other.knowledge_points.append(kp2)
+    db_session.add(other)
+    await db_session.commit()
+    await db_session.refresh(other)
+    student = await service.create_student(
+        db_session, subject_id=subject.id, name="AI推荐", grade=9, user_id=None
+    )
+    for _ in range(3):
+        await service.create_attempt(
+            db_session, subject_id=subject.id, student_id=student["id"],
+            question_id=question.id, result="wrong", error_reasons=["计算错误"],
+        )
+
+    async def fake_resolve(db, is_vision=False):
+        return "openai", {"API_KEY": "x", "MODEL_NAME": "deepseek-flash"}
+
+    class FakeProvider:
+        async def chat_stream(self, messages, config, tools=None):
+            yield __import__("json").dumps({
+                "summary": "补基础",
+                "insufficient_data": False,
+                "confidence": 0.8,
+                "weak_knowledge_points": [
+                    {"id": kp1.id, "name": kp1.name, "reason": "连续错误", "confidence": 0.9, "evidence": "3次错误"}
+                ],
+                "prerequisite_gaps": [],
+                "error_patterns": [],
+                "recommended_stage": 2,
+                "recommended_difficulty": [2, 3],
+                "training_goal": "专项巩固薄弱知识点",
+                "suggestions": ["练习基础题"],
+            })
+
+    monkeypatch.setattr("app.services.importing.provider_config.resolve_active_provider", fake_resolve)
+    monkeypatch.setattr("app.services.ai_provider.get_ai_provider", lambda name: FakeProvider())
+    result = await service.recommend_questions(
+        db_session, subject_id=subject.id, student_id=student["id"], use_ai_diagnosis=True
+    )
+    assert result["ai"]["used"] is True
+    assert result["ai"]["model"] == "deepseek-flash"
+    assert result["training_goal"] == "专项巩固薄弱知识点"
+    assert result["target_stage"] == 2
+    assert result["target_difficulty"] == [2, 3]
+    first = result["items"][0]
+    assert first["question_id"] == question.id
+    assert "AI 诊断薄弱知识点" in first["reasons"]
+
+
+async def test_recommendation_falls_back_when_ai_diagnosis_fails(db_session, monkeypatch):
+    subject, _, _, question = await _seed(db_session)
+    student = await service.create_student(
+        db_session, subject_id=subject.id, name="AI回退", grade=9, user_id=None
+    )
+
+    async def fake_resolve(db, is_vision=False):
+        return "openai", {"API_KEY": "x", "MODEL_NAME": "m"}
+
+    class FakeProvider:
+        async def chat_stream(self, messages, config, tools=None):
+            raise TimeoutError("down")
+            yield ""
+
+    monkeypatch.setattr("app.services.importing.provider_config.resolve_active_provider", fake_resolve)
+    monkeypatch.setattr("app.services.ai_provider.get_ai_provider", lambda name: FakeProvider())
+    result = await service.recommend_questions(
+        db_session, subject_id=subject.id, student_id=student["id"], use_ai_diagnosis=True
+    )
+    assert result["items"]
+    assert result["ai"]["used"] is False
+    assert "规则推荐" in result["ai"]["reason"] or "AI 诊断失败" in result["ai"]["reason"]
+
+
+async def test_session_and_student_feedback(db_session):
+    subject, kp1, kp2, question = await _seed(db_session)
+    other = Question(
+        content='{"type":"doc","content":[]}', q_type=QuestionType.SINGLE_CHOICE,
+        status="published", difficulty=2, subject_id=subject.id,
+    )
+    other.knowledge_points.append(kp2)
+    db_session.add(other)
+    await db_session.commit()
+    await db_session.refresh(other)
+    student = await service.create_student(
+        db_session, subject_id=subject.id, name="反馈学生", grade=9, user_id=None
+    )
+    session = await service.create_session(
+        db_session, subject_id=subject.id, student_id=student["id"],
+        question_ids=[question.id, other.id], mode="recommendation",
+    )
+    await service.create_attempt(
+        db_session, subject_id=subject.id, student_id=student["id"],
+        question_id=question.id, result="correct", session_id=session["id"],
+    )
+    await service.create_attempt(
+        db_session, subject_id=subject.id, student_id=student["id"],
+        question_id=other.id, result="partial", session_id=session["id"],
+    )
+    feedback = await service.session_feedback(
+        db_session, subject_id=subject.id, session_id=session["id"]
+    )
+    assert feedback["summary"]["total"] == 2
+    assert feedback["summary"]["completed"] == 2
+    assert feedback["summary"]["completion_rate"] == 1.0
+    assert feedback["summary"]["accuracy"] == pytest.approx(0.75)
+    overall = await service.recommendation_feedback(
+        db_session, subject_id=subject.id, student_id=student["id"], days=30
+    )
+    assert overall["overall"]["sessions"] == 1
+    assert overall["overall"]["completed_questions"] == 2
+    assert overall["overall"]["accuracy"] == pytest.approx(0.75)
+
+    # Latest result per question wins.
+    await service.create_attempt(
+        db_session, subject_id=subject.id, student_id=student["id"],
+        question_id=question.id, result="wrong", session_id=session["id"],
+    )
+    feedback = await service.session_feedback(
+        db_session, subject_id=subject.id, session_id=session["id"]
+    )
+    assert feedback["summary"]["correct"] == 0
+    assert feedback["summary"]["wrong"] == 1
+    assert feedback["summary"]["partial"] == 1
+    assert feedback["summary"]["accuracy"] == pytest.approx(0.25)
+
+
+async def test_feedback_empty_session(db_session):
+    subject, _, _, question = await _seed(db_session)
+    student = await service.create_student(
+        db_session, subject_id=subject.id, name="空反馈", grade=9, user_id=None
+    )
+    session = await service.create_session(
+        db_session, subject_id=subject.id, student_id=student["id"], question_ids=[question.id]
+    )
+    feedback = await service.session_feedback(
+        db_session, subject_id=subject.id, session_id=session["id"]
+    )
+    assert feedback["summary"]["total"] == 1
+    assert feedback["summary"]["completed"] == 0
+    assert feedback["summary"]["completion_rate"] == 0.0
+    assert feedback["summary"]["accuracy"] is None
+
+
+async def test_recommendation_falls_back_on_unexpected_diagnosis_error(db_session, monkeypatch):
+    subject, _, _, question = await _seed(db_session)
+    student = await service.create_student(
+        db_session, subject_id=subject.id, name="异常回退", grade=9, user_id=None
+    )
+
+    async def boom(db, *, subject_id, student_id):
+        raise RuntimeError("unexpected diagnosis failure")
+
+    monkeypatch.setattr(service, "diagnose_student", boom)
+    result = await service.recommend_questions(
+        db_session, subject_id=subject.id, student_id=student["id"], use_ai_diagnosis=True
+    )
+    assert result["items"]
+    assert result["ai"]["used"] is False
+    assert "RuntimeError" in result["ai"]["reason"]

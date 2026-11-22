@@ -182,3 +182,45 @@ async def test_config_superuser_only(client, db_session):
     )
     assert updated.status_code == 200
     assert updated.json()["partial_weight"] == 0.4
+
+
+async def test_feedback_api(client, db_session):
+    admin, manager, outsider, subject, question = await _ctx(db_session)
+    student = await client.post(
+        f"{API}/students", json={"subject_id": subject.id, "name": "反馈API", "grade": 9},
+        headers=_auth(manager),
+    )
+    sid = student.json()["id"]
+    session = await client.post(
+        f"{API}/sessions",
+        json={"subject_id": subject.id, "student_id": sid, "question_ids": [question.id]},
+        headers=_auth(manager),
+    )
+    assert session.status_code == 200, session.text
+    session_id = session.json()["id"]
+    attempt = await client.post(
+        f"{API}/attempts",
+        json={
+            "subject_id": subject.id, "student_id": sid, "question_id": question.id,
+            "result": "correct", "session_id": session_id,
+        },
+        headers=_auth(manager),
+    )
+    assert attempt.status_code == 200, attempt.text
+    feedback = await client.get(
+        f"{API}/sessions/{session_id}/feedback",
+        params={"subject_id": subject.id}, headers=_auth(manager),
+    )
+    assert feedback.status_code == 200
+    assert feedback.json()["summary"]["completed"] == 1
+    overall = await client.get(
+        f"{API}/students/{sid}/feedback", params={"subject_id": subject.id},
+        headers=_auth(manager),
+    )
+    assert overall.status_code == 200
+    assert overall.json()["overall"]["completion_rate"] == 1.0
+    denied = await client.get(
+        f"{API}/students/{sid}/feedback", params={"subject_id": subject.id},
+        headers=_auth(outsider),
+    )
+    assert denied.status_code == 403

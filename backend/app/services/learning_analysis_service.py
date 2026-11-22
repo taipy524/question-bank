@@ -25,7 +25,11 @@ from app.models.knowledge_point import KnowledgePoint
 from app.models.question import Question, question_knowledge_points
 from app.models.subject import Subject
 from app.models.system_setting import SystemSetting
-from app.models.taxonomy import TaxonomyPrerequisite, TaxonomyTopicStandard
+from app.models.taxonomy import (
+    KnowledgePointTaxonomy,
+    TaxonomyPrerequisite,
+    TaxonomyTopicStandard,
+)
 from app.models.learning_analysis import (
     LearningAttempt,
     LearningImportBatch,
@@ -358,7 +362,7 @@ async def create_attempt(
     question = await _get_question(db, subject_id=subject_id, question_id=question_id)
     if session_id is not None:
         session = await get_session(db, subject_id=subject_id, session_id=session_id)
-        if session.student_id != student.id:
+        if session["student_id"] != student.id:
             raise LearningError("session belongs to another student", status_code=403)
     reasons = _normalize_reasons(error_reasons)
     config = await get_config(db)
@@ -558,6 +562,155 @@ async def list_reviews(
 # ---------------------------------------------------------------------------
 
 
+
+STATS_WINDOW_DAYS = 30
+MIN_VALID_ATTEMPTS = 3
+RISK_CONSECUTIVE_WRONG = 2
+
+
+def _confidence_for(samples: int) -> str:
+    if samples < MIN_VALID_ATTEMPTS:
+        return "insufficient"
+    if samples < 6:
+        return "low"
+    if samples < 10:
+        return "medium"
+    return "high"
+
+
+def _trend_for(
+    recent_attempts: int,
+    recent_score: float,
+    previous_attempts: int,
+    previous_score: float,
+) -> str:
+    if recent_attempts < MIN_VALID_ATTEMPTS or previous_attempts < MIN_VALID_ATTEMPTS:
+        return "unknown"
+    delta = recent_score - previous_score
+    if delta >= 0.1:
+        return "improving"
+    if delta <= -0.1:
+        return "declining"
+    return "stable"
+
+
+async def _window_metrics(
+    db: AsyncSession, *, subject_id: int, student_id: int, weight: float
+) -> tuple[dict[int, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Compute recent/previous-window metrics and risk signals.
+
+    Cumulative statistics remain in ``compute_mastery``; this helper only adds
+    recent-window, trend, confidence and consecutive-wrong signals.
+    """
+    rows = (
+        await db.execute(
+            select(
+                LearningAttempt.question_id,
+                LearningAttempt.result,
+                LearningAttempt.answered_at,
+                Question.q_type,
+            )
+            .join(Question, Question.id == LearningAttempt.question_id)
+            .where(
+                LearningAttempt.subject_id == subject_id,
+                LearningAttempt.student_id == student_id,
+            )
+            .order_by(LearningAttempt.answered_at.asc(), LearningAttempt.id.asc())
+        )
+    ).all()
+    question_ids = {row[0] for row in rows}
+    kp_map: dict[int, set[int]] = {}
+    if question_ids:
+        links = (
+            await db.execute(
+                select(
+                    question_knowledge_points.c.question_id,
+                    question_knowledge_points.c.knowledge_point_id,
+                ).where(question_knowledge_points.c.question_id.in_(question_ids))
+            )
+        ).all()
+        for question_id, kp_id in links:
+            kp_map.setdefault(question_id, set()).add(kp_id)
+
+    now = _now()
+    recent_start = now - timedelta(days=STATS_WINDOW_DAYS)
+    previous_start = now - timedelta(days=STATS_WINDOW_DAYS * 2)
+    kp_metrics: dict[int, dict[str, Any]] = {}
+    type_metrics: dict[str, dict[str, Any]] = {}
+
+    def _entry(bucket: dict, key: Any) -> dict[str, Any]:
+        return bucket.setdefault(
+            key,
+            {
+                "recent_attempts": 0,
+                "recent_correct": 0,
+                "recent_wrong": 0,
+                "recent_partial": 0,
+                "previous_attempts": 0,
+                "previous_correct": 0,
+                "previous_wrong": 0,
+                "previous_partial": 0,
+                "last_attempt_at": None,
+                "sequence": [],
+            },
+        )
+
+    for question_id, result, answered_at, q_type in rows:
+        type_key = q_type.value if hasattr(q_type, "value") else str(q_type)
+        keys: list[tuple[dict, Any]] = [(type_metrics, type_key)]
+        for kp_id in kp_map.get(question_id, set()):
+            keys.append((kp_metrics, kp_id))
+        for bucket, key in keys:
+            entry = _entry(bucket, key)
+            if entry["last_attempt_at"] is None or answered_at > entry["last_attempt_at"]:
+                entry["last_attempt_at"] = answered_at
+            entry["sequence"].append((answered_at, result))
+            if answered_at >= recent_start:
+                entry["recent_attempts"] += 1
+                entry[f"recent_{result}"] += 1
+            elif answered_at >= previous_start:
+                entry["previous_attempts"] += 1
+                entry[f"previous_{result}"] += 1
+
+    def _finalize(bucket: dict) -> None:
+        for entry in bucket.values():
+            recent_score = (
+                (entry["recent_correct"] + entry["recent_partial"] * weight)
+                / entry["recent_attempts"]
+                if entry["recent_attempts"]
+                else 0.0
+            )
+            previous_score = (
+                (entry["previous_correct"] + entry["previous_partial"] * weight)
+                / entry["previous_attempts"]
+                if entry["previous_attempts"]
+                else 0.0
+            )
+            entry["recent_score"] = round(recent_score, 4)
+            entry["previous_score"] = round(previous_score, 4)
+            entry["trend"] = _trend_for(
+                entry["recent_attempts"],
+                recent_score,
+                entry["previous_attempts"],
+                previous_score,
+            )
+            entry["sequence"].sort(key=lambda item: item[0], reverse=True)
+            consecutive = 0
+            for answered_at, result in entry["sequence"]:
+                if answered_at < recent_start:
+                    break
+                if result != "wrong":
+                    break
+                consecutive += 1
+            entry["consecutive_wrong"] = consecutive
+            entry["risk"] = consecutive >= RISK_CONSECUTIVE_WRONG
+            del entry["sequence"]
+
+    _finalize(kp_metrics)
+    _finalize(type_metrics)
+    return kp_metrics, type_metrics
+
+
 def _mastery_status(score: float, samples: int, config: dict[str, Any]) -> str:
     if samples < int(config["mastery_min_samples"]):
         return "unassessed"
@@ -577,6 +730,9 @@ async def compute_mastery(
     await get_student(db, subject_id=subject_id, student_id=student_id)
     config = config or await get_config(db)
     weight = float(config["partial_weight"])
+    window_kp_metrics, _ = await _window_metrics(
+        db, subject_id=subject_id, student_id=student_id, weight=weight
+    )
     rows = (
         await db.execute(
             select(
@@ -612,9 +768,32 @@ async def compute_mastery(
         score = (entry["correct"] + entry["partial"] * weight) / entry["attempts"] if entry["attempts"] else 0.0
         entry["score"] = round(score, 4)
         entry["status"] = _mastery_status(score, entry["attempts"], config)
+        metrics = window_kp_metrics.get(kp_id, {})
+        entry.update(
+            {
+                "recent_attempts": metrics.get("recent_attempts", 0),
+                "recent_correct": metrics.get("recent_correct", 0),
+                "recent_wrong": metrics.get("recent_wrong", 0),
+                "recent_partial": metrics.get("recent_partial", 0),
+                "recent_score": metrics.get("recent_score", 0.0),
+                "previous_score": metrics.get("previous_score", 0.0),
+                "trend": metrics.get("trend", "unknown"),
+                "consecutive_wrong": metrics.get("consecutive_wrong", 0),
+                "risk": metrics.get("risk", False),
+                "confidence": _confidence_for(entry["attempts"]),
+                "last_attempt_at": (
+                    metrics["last_attempt_at"].isoformat()
+                    if metrics.get("last_attempt_at")
+                    else None
+                ),
+            }
+        )
     return {
         "student_id": student_id,
         "partial_weight": weight,
+        "window_days": STATS_WINDOW_DAYS,
+        "min_valid_attempts": MIN_VALID_ATTEMPTS,
+        "risk_consecutive_wrong": RISK_CONSECUTIVE_WRONG,
         "knowledge_points": sorted(aggregated.values(), key=lambda item: (item["score"], item["knowledge_point_id"])),
     }
 
@@ -625,6 +804,9 @@ async def compute_type_mastery(
     await get_student(db, subject_id=subject_id, student_id=student_id)
     config = config or await get_config(db)
     weight = float(config["partial_weight"])
+    _, window_type_metrics = await _window_metrics(
+        db, subject_id=subject_id, student_id=student_id, weight=weight
+    )
     rows = (
         await db.execute(
             select(Question.q_type, LearningAttempt.result, func.count(LearningAttempt.id))
@@ -643,6 +825,26 @@ async def compute_type_mastery(
         score = (entry["correct"] + entry["partial"] * weight) / entry["attempts"] if entry["attempts"] else 0.0
         entry["score"] = round(score, 4)
         entry["status"] = _mastery_status(score, entry["attempts"], config)
+        metrics = window_type_metrics.get(entry["q_type"], {})
+        entry.update(
+            {
+                "recent_attempts": metrics.get("recent_attempts", 0),
+                "recent_correct": metrics.get("recent_correct", 0),
+                "recent_wrong": metrics.get("recent_wrong", 0),
+                "recent_partial": metrics.get("recent_partial", 0),
+                "recent_score": metrics.get("recent_score", 0.0),
+                "previous_score": metrics.get("previous_score", 0.0),
+                "trend": metrics.get("trend", "unknown"),
+                "consecutive_wrong": metrics.get("consecutive_wrong", 0),
+                "risk": metrics.get("risk", False),
+                "confidence": _confidence_for(entry["attempts"]),
+                "last_attempt_at": (
+                    metrics["last_attempt_at"].isoformat()
+                    if metrics.get("last_attempt_at")
+                    else None
+                ),
+            }
+        )
     return sorted(grouped.values(), key=lambda item: item["q_type"])
 
 
@@ -692,6 +894,7 @@ async def recommend_questions(
     limit: int = 10,
     include_unpublished: bool = False,
     exclude_practiced: bool = True,
+    use_ai_diagnosis: bool = False,
 ) -> dict[str, Any]:
     student = await get_student(db, subject_id=subject_id, student_id=student_id)
     config = await get_config(db)
@@ -722,7 +925,48 @@ async def recommend_questions(
         reason = (
             "no_published_questions" if not include_unpublished else "no_available_questions"
         )
-        return {"items": [], "reason": reason, "student_id": student_id, "mode": mode, "stage": stage}
+        return {
+            "items": [],
+            "reason": reason,
+            "student_id": student_id,
+            "mode": mode,
+            "stage": stage,
+            "ai": {"requested": use_ai_diagnosis, "used": False, "reason": "no_candidates"},
+        }
+
+    # One AI diagnosis is allowed per recommendation request; never per question.
+    ai_meta: dict[str, Any] = {
+        "requested": bool(use_ai_diagnosis),
+        "used": False,
+        "reason": None,
+        "provider": None,
+        "model": None,
+    }
+    diagnosis: dict[str, Any] | None = None
+    if use_ai_diagnosis:
+        try:
+            diagnosis_payload = await diagnose_student(
+                db, subject_id=subject_id, student_id=student_id
+            )
+            diagnosis = diagnosis_payload["diagnosis"]
+            ai_meta.update(
+                {
+                    "used": True,
+                    "provider": diagnosis_payload.get("provider"),
+                    "model": diagnosis_payload.get("model"),
+                    "insufficient_data": diagnosis.get("insufficient_data", False),
+                }
+            )
+        except Exception as exc:
+            # AI diagnosis is an optional enhancement.  Any failure at this
+            # boundary (provider, DB read, unexpected response handling) must
+            # fall back to rule recommendation instead of failing the request.
+            ai_meta["reason"] = (
+                exc.message
+                if isinstance(exc, LearningError)
+                else f"AI 诊断失败（{type(exc).__name__}）"
+            )
+            diagnosis = None
 
     latest_results = (
         await _latest_attempt_results(db, subject_id=subject_id, student_id=student_id)
@@ -740,20 +984,29 @@ async def recommend_questions(
     ).scalars().all()
     wrong_ids = set(wrong_rows)
     mastery = await compute_mastery(db, subject_id=subject_id, student_id=student_id, config=config)
-    weak_kp_ids = {item["knowledge_point_id"] for item in mastery["knowledge_points"] if item["status"] in {"weak", "learning"}}
-    prerequisite_kp_ids = set()
-    if weak_kp_ids:
+    weak_kp_ids = {
+        item["knowledge_point_id"]
+        for item in mastery["knowledge_points"]
+        if item["status"] in {"weak", "learning"}
+    }
+    diagnosis_weak_ids = {
+        int(item["id"])
+        for item in (diagnosis or {}).get("weak_knowledge_points") or []
+        if item.get("id") is not None
+    }
+    target_weak_ids = weak_kp_ids | diagnosis_weak_ids
+    prerequisite_kp_ids: set[int] = set()
+    if target_weak_ids:
         prerequisite_kp_ids = set(
             (
                 await db.execute(
                     select(TaxonomyPrerequisite.prerequisite_knowledge_point_id).where(
-                        TaxonomyPrerequisite.knowledge_point_id.in_(weak_kp_ids),
+                        TaxonomyPrerequisite.knowledge_point_id.in_(target_weak_ids),
                         TaxonomyPrerequisite.is_current.is_(True),
                     )
                 )
             ).scalars().all()
         )
-    target_kps = set(knowledge_point_ids or []) | weak_kp_ids | prerequisite_kp_ids
     wrong_types = {
         q_type
         for (q_type,) in (
@@ -793,25 +1046,88 @@ async def recommend_questions(
             )
         ).all()
         kp_name_map = {kp_id: name for kp_id, name in kp_rows}
+    chapter_by_kp: dict[int, str] = {}
+    domain_by_kp: dict[int, str] = {}
+    if all_kp_ids:
+        meta_rows = (
+            await db.execute(
+                select(
+                    KnowledgePointTaxonomy.knowledge_point_id,
+                    KnowledgePointTaxonomy.chapter,
+                    KnowledgePointTaxonomy.domain,
+                ).where(KnowledgePointTaxonomy.knowledge_point_id.in_(all_kp_ids))
+            )
+        ).all()
+        for kp_id, chapter, domain in meta_rows:
+            if chapter:
+                chapter_by_kp[kp_id] = chapter
+            if domain:
+                domain_by_kp[kp_id] = domain
+    weak_chapters = {chapter_by_kp[kp] for kp in target_weak_ids if kp in chapter_by_kp}
+    weak_domains = {domain_by_kp[kp] for kp in target_weak_ids if kp in domain_by_kp}
+
+    recent_cutoff = _now() - timedelta(days=7)
+    recent_recommended = set(
+        (
+            await db.execute(
+                select(LearningSessionItem.question_id)
+                .join(LearningSession, LearningSession.id == LearningSessionItem.session_id)
+                .where(
+                    LearningSession.subject_id == subject_id,
+                    LearningSession.student_id == student_id,
+                    LearningSession.created_at >= recent_cutoff,
+                )
+                .distinct()
+            )
+        ).scalars().all()
+    )
+
+    diagnosis_difficulty: list[int] | None = None
+    if diagnosis and not diagnosis.get("insufficient_data"):
+        raw_difficulty = diagnosis.get("recommended_difficulty")
+        if isinstance(raw_difficulty, list) and len(raw_difficulty) == 2:
+            try:
+                diagnosis_difficulty = [
+                    min(5, max(1, int(raw_difficulty[0]))),
+                    min(5, max(1, int(raw_difficulty[1]))),
+                ]
+            except (TypeError, ValueError):
+                diagnosis_difficulty = None
+
     items = []
     for question in rows:
         if exclude_practiced and question.id in practiced:
             continue
         kp_ids = kp_map.get(question.id, set())
-        reasons = []
+        reasons: list[str] = []
         score = 0.0
-        if question.id in wrong_ids:
-            reasons.append("错题/部分正确历史")
-            score += 10
-        if kp_ids & weak_kp_ids:
-            reasons.append("薄弱知识点")
-            score += 5
-        if kp_ids & prerequisite_kp_ids:
-            reasons.append("先修知识点补强")
-            score += 3
-        if question.q_type in wrong_types:
-            reasons.append("同题型强化")
-            score += 2
+
+        def add(condition: bool, reason: str, points: float) -> None:
+            nonlocal score
+            if condition:
+                if reason not in reasons:
+                    reasons.append(reason)
+                score += points
+
+        add(question.id in wrong_ids, "错题/部分正确历史", 10)
+        add(bool(kp_ids & target_weak_ids), "薄弱知识点", 5)
+        add(bool(kp_ids & diagnosis_weak_ids), "AI 诊断薄弱知识点", 8)
+        add(bool(kp_ids & prerequisite_kp_ids), "先修知识点补强", 3)
+        question_chapters = {chapter_by_kp[kp] for kp in kp_ids if kp in chapter_by_kp}
+        question_domains = {domain_by_kp[kp] for kp in kp_ids if kp in domain_by_kp}
+        add(bool(question_chapters & weak_chapters), "同章节召回", 2)
+        add(bool(question_domains & weak_domains), "同领域召回", 1)
+        add(question.q_type in wrong_types, "同题型强化", 2)
+        add(len(kp_ids) >= 2, "综合训练", 1)
+        if diagnosis_difficulty:
+            add(
+                diagnosis_difficulty[0] <= question.difficulty <= diagnosis_difficulty[1],
+                "AI 建议难度匹配",
+                2,
+            )
+        if question.id in recent_recommended:
+            reasons.append("近期已推荐")
+            score -= 5
         if not reasons:
             reasons.append("常规推荐")
         items.append(
@@ -832,10 +1148,57 @@ async def recommend_questions(
                 "analysis": parse_json_field(question.analysis),
                 "reasons": reasons,
                 "score": score,
+                "recently_recommended": question.id in recent_recommended,
             }
         )
     items.sort(key=lambda item: (-item["score"], item["difficulty"], item["question_id"]))
-    selected = items[: max(1, min(int(limit), 100))]
+
+    # Diversity: cap suggestions per knowledge point and chapter; prefer new
+    # questions first, then fall back to recently recommended ones only if needed.
+    max_limit = max(1, min(int(limit), 100))
+    selected: list[dict[str, Any]] = []
+    overflow: list[dict[str, Any]] = []
+    kp_count: dict[int, int] = {}
+    chapter_count: dict[str, int] = {}
+    selected_ids: set[int] = set()
+
+    def can_select(item: dict[str, Any], *, ignore_recent: bool) -> bool:
+        if item["question_id"] in selected_ids:
+            return False
+        if not ignore_recent and item["recently_recommended"]:
+            return False
+        if any(kp_count.get(kp, 0) >= 2 for kp in item["knowledge_point_ids"]):
+            return False
+        item_chapters = {
+            chapter_by_kp[kp] for kp in item["knowledge_point_ids"] if kp in chapter_by_kp
+        }
+        if any(chapter_count.get(chapter, 0) >= 4 for chapter in item_chapters):
+            return False
+        return True
+
+    for item in items:
+        if can_select(item, ignore_recent=False):
+            selected.append(item)
+            selected_ids.add(item["question_id"])
+            for kp in item["knowledge_point_ids"]:
+                kp_count[kp] = kp_count.get(kp, 0) + 1
+            for chapter in {
+                chapter_by_kp[kp] for kp in item["knowledge_point_ids"] if kp in chapter_by_kp
+            }:
+                chapter_count[chapter] = chapter_count.get(chapter, 0) + 1
+        else:
+            overflow.append(item)
+        if len(selected) >= max_limit:
+            break
+    if len(selected) < max_limit:
+        for item in overflow:
+            if item["question_id"] in selected_ids:
+                continue
+            selected.append(item)
+            selected_ids.add(item["question_id"])
+            if len(selected) >= max_limit:
+                break
+
     if not selected:
         return {
             "items": [],
@@ -843,7 +1206,18 @@ async def recommend_questions(
             "student_id": student_id,
             "mode": mode,
             "stage": stage,
+            "ai": ai_meta,
         }
+    target_stage = (
+        diagnosis.get("recommended_stage")
+        if diagnosis and not diagnosis.get("insufficient_data")
+        else (stage if mode == "four_stage" else None)
+    )
+    training_goal = (
+        (diagnosis or {}).get("training_goal")
+        or (STAGE_NAMES.get(int(target_stage)) if target_stage else None)
+        or "错题与薄弱点巩固"
+    )
     return {
         "items": selected,
         "reason": None,
@@ -852,6 +1226,10 @@ async def recommend_questions(
         "stage": stage,
         "include_unpublished": include_unpublished,
         "stage_name": STAGE_NAMES.get(stage) if stage else None,
+        "training_goal": training_goal,
+        "target_stage": target_stage,
+        "target_difficulty": diagnosis_difficulty,
+        "ai": ai_meta,
     }
 
 
@@ -1432,4 +1810,478 @@ async def student_report(
                 include_unpublished=False,
             )
         )["items"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: AI learning diagnosis (on-demand, never persisted)
+# ---------------------------------------------------------------------------
+
+DIAGNOSIS_STAGES = {1: "基础补弱", 2: "专项巩固", 3: "变式训练", 4: "综合检测"}
+
+
+async def _diagnosis_context(
+    db: AsyncSession, *, subject_id: int, student_id: int
+) -> dict[str, Any]:
+    student = await get_student(db, subject_id=subject_id, student_id=student_id)
+    mastery = await compute_mastery(db, subject_id=subject_id, student_id=student_id)
+    type_mastery = await compute_type_mastery(
+        db, subject_id=subject_id, student_id=student_id
+    )
+    attempts = await list_attempts(
+        db, subject_id=subject_id, student_id=student_id, limit=1000
+    )
+    wrong = await list_wrong_questions(
+        db, subject_id=subject_id, student_id=student_id, limit=100
+    )
+    by_id = {item["knowledge_point_id"]: item for item in mastery["knowledge_points"]}
+    weak = [
+        item
+        for item in mastery["knowledge_points"]
+        if item["status"] in {"weak", "learning"}
+    ]
+    eligible: dict[int, dict[str, Any]] = {}
+    for item in weak:
+        eligible[item["knowledge_point_id"]] = {
+            "id": item["knowledge_point_id"],
+            "name": item["name"],
+            "status": item["status"],
+            "score": item["score"],
+            "recent_score": item["recent_score"],
+            "trend": item["trend"],
+            "confidence": item["confidence"],
+            "recent_attempts": item["recent_attempts"],
+            "consecutive_wrong": item["consecutive_wrong"],
+        }
+    prerequisite_gaps = []
+    if weak:
+        weak_ids = [item["knowledge_point_id"] for item in weak]
+        rows = (
+            await db.execute(
+                select(
+                    TaxonomyPrerequisite.prerequisite_knowledge_point_id,
+                    KnowledgePoint.name,
+                )
+                .join(
+                    KnowledgePoint,
+                    KnowledgePoint.id == TaxonomyPrerequisite.prerequisite_knowledge_point_id,
+                )
+                .where(
+                    TaxonomyPrerequisite.knowledge_point_id.in_(weak_ids),
+                    TaxonomyPrerequisite.is_current.is_(True),
+                )
+                .distinct()
+            )
+        ).all()
+        for prerequisite_id, name in rows:
+            prerequisite_state = by_id.get(prerequisite_id, {})
+            status = prerequisite_state.get("status", "unassessed")
+            if status in {"basic", "mastered"}:
+                continue
+            eligible.setdefault(
+                prerequisite_id,
+                {
+                    "id": prerequisite_id,
+                    "name": name,
+                    "status": status,
+                    "score": prerequisite_state.get("score", 0.0),
+                    "recent_score": prerequisite_state.get("recent_score", 0.0),
+                    "trend": prerequisite_state.get("trend", "unknown"),
+                    "confidence": prerequisite_state.get("confidence", "insufficient"),
+                    "recent_attempts": prerequisite_state.get("recent_attempts", 0),
+                    "consecutive_wrong": prerequisite_state.get("consecutive_wrong", 0),
+                },
+            )
+            prerequisite_gaps.append(eligible[prerequisite_id])
+    wrong_summary = [
+        {
+            "question_id": item["question_id"],
+            "q_type": item["question"]["q_type"],
+            "difficulty": item["question"]["difficulty"],
+            "wrong_count": item["wrong_count"],
+            "partial_count": item["partial_count"],
+            "error_reasons": item["error_reasons"],
+        }
+        for item in wrong[:30]
+    ]
+    counts = {"correct": 0, "wrong": 0, "partial": 0}
+    for attempt in attempts:
+        counts[attempt["result"]] = counts.get(attempt["result"], 0) + 1
+    return {
+        "student": {"id": student.id, "name": student.name, "grade": student.grade},
+        "attempt_summary": {
+            "total": len(attempts),
+            **counts,
+            "recent_attempts": sum(item["recent_attempts"] for item in mastery["knowledge_points"]),
+            "window_days": mastery["window_days"],
+            "data_insufficient": len(attempts) < MIN_VALID_ATTEMPTS,
+        },
+        "weak_knowledge_points": weak,
+        "eligible_knowledge_points": list(eligible.values()),
+        "prerequisite_gaps": prerequisite_gaps,
+        "type_mastery": type_mastery,
+        "wrong_questions": wrong_summary,
+        "mastery_meta": {
+            "partial_weight": mastery["partial_weight"],
+            "min_valid_attempts": mastery["min_valid_attempts"],
+            "risk_consecutive_wrong": mastery["risk_consecutive_wrong"],
+        },
+    }
+
+
+def _diagnosis_prompt() -> str:
+    return (
+        "你是初中数学学习诊断助手。只根据用户提供的学习统计做诊断，不得编造答题记录或知识点。"
+        "必须输出严格 JSON（不要 markdown、不要解释），结构："
+        "{"
+        '"summary": "一句话诊断摘要",'
+        '"insufficient_data": true/false,'
+        '"confidence": 0到1的小数,'
+        '"weak_knowledge_points": [{"id": 整数, "name": "名称", "reason": "证据/原因", "confidence": 0到1}],'
+        '"prerequisite_gaps": [{"id": 整数, "name": "名称", "reason": "证据/原因"}],'
+        '"error_patterns": [{"pattern": "错误模式", "evidence": "数据证据"}],'
+        '"recommended_stage": 1到4的整数,'
+        '"recommended_difficulty": [最小难度, 最大难度],'
+        '"training_goal": "训练目标",'
+        '"suggestions": ["建议1", "建议2"]'
+        "}。"
+        "知识点只能从提供的 eligible_knowledge_points 中选择 id；"
+        "若数据不足（total < 3 或明确 insufficient）必须设置 insufficient_data=true，"
+        "不得给出确定诊断结论。4 个阶段：1 基础补弱、2 专项巩固、3 变式训练、4 综合检测。"
+    )
+
+
+def _confidence_value(value: Any) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        return min(1.0, max(0.0, float(value)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _strip_json_fence(raw: str) -> str:
+    text = raw.strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+    return text.strip()
+
+
+async def diagnose_student(
+    db: AsyncSession, *, subject_id: int, student_id: int
+) -> dict[str, Any]:
+    """Call the active DeepSeek text model on demand.
+
+    The diagnosis is returned to the caller and never persisted; it never
+    modifies attempts, mastery, questions or knowledge points.
+    """
+    from app.services.ai_provider import get_ai_provider
+    from app.services.importing.provider_config import resolve_active_provider
+
+    context = await _diagnosis_context(
+        db, subject_id=subject_id, student_id=student_id
+    )
+    provider_name, config = await resolve_active_provider(db, is_vision=False)
+    if provider_name is None:
+        raise LearningError("未配置激活的文本 AI 模型，无法生成诊断", status_code=503)
+    provider = get_ai_provider(provider_name)
+    chunks: list[str] = []
+    try:
+        async for chunk in provider.chat_stream(
+            [
+                {"role": "system", "content": _diagnosis_prompt()},
+                {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
+            ],
+            config,
+        ):
+            if isinstance(chunk, str):
+                chunks.append(chunk)
+    except Exception as exc:
+        raise LearningError(
+            f"AI 诊断失败（{type(exc).__name__}），规则推荐仍可正常使用",
+            status_code=503,
+        ) from exc
+
+    raw = _strip_json_fence("".join(chunks))
+    try:
+        diagnosis = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise LearningError("AI 诊断返回不是合法 JSON，规则推荐仍可正常使用", status_code=502) from exc
+    if not isinstance(diagnosis, dict):
+        raise LearningError("AI 诊断返回结构异常", status_code=502)
+
+    eligible = {
+        item["id"]: item["name"] for item in context["eligible_knowledge_points"]
+    }
+    warnings: list[str] = []
+    normalized_rows = []
+    for item in diagnosis.get("weak_knowledge_points") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            kp_id = int(item.get("id"))
+        except (TypeError, ValueError):
+            warnings.append("AI 返回了无有效 ID 的知识点，已忽略")
+            continue
+        if kp_id not in eligible:
+            warnings.append(f"AI 返回了不在候选范围内的知识点 id={kp_id}，已忽略")
+            continue
+        confidence = item.get("confidence")
+        try:
+            confidence = min(1.0, max(0.0, float(confidence)))
+        except (TypeError, ValueError):
+            confidence = None
+        normalized_rows.append(
+            {
+                "id": kp_id,
+                "name": eligible[kp_id],
+                "reason": str(item.get("reason") or ""),
+                "confidence": confidence,
+            }
+        )
+    normalized_gaps = []
+    for item in diagnosis.get("prerequisite_gaps") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            kp_id = int(item.get("id"))
+        except (TypeError, ValueError):
+            continue
+        if kp_id not in eligible:
+            warnings.append(f"AI 返回了不在候选范围内的先修知识点 id={kp_id}，已忽略")
+            continue
+        normalized_gaps.append(
+            {
+                "id": kp_id,
+                "name": eligible[kp_id],
+                "reason": str(item.get("reason") or ""),
+            }
+        )
+    try:
+        recommended_stage = int(diagnosis.get("recommended_stage"))
+    except (TypeError, ValueError):
+        recommended_stage = 1
+    recommended_stage = min(4, max(1, recommended_stage))
+    difficulty = diagnosis.get("recommended_difficulty")
+    if not isinstance(difficulty, list) or len(difficulty) != 2:
+        difficulty = [1, 5]
+    else:
+        try:
+            difficulty = [min(5, max(1, int(difficulty[0]))), min(5, max(1, int(difficulty[1])))]
+            if difficulty[0] > difficulty[1]:
+                difficulty = [difficulty[1], difficulty[0]]
+        except (TypeError, ValueError):
+            difficulty = [1, 5]
+    insufficient = bool(diagnosis.get("insufficient_data")) or bool(
+        context["attempt_summary"]["data_insufficient"]
+    )
+    return {
+        "available": True,
+        "provider": provider_name,
+        "model": config.get("MODEL_NAME"),
+        "student_id": student_id,
+        "generated_at": _now().isoformat(),
+        "context": {
+            "attempt_summary": context["attempt_summary"],
+            "mastery_meta": context["mastery_meta"],
+            "weak_knowledge_point_ids": [item["knowledge_point_id"] for item in context["weak_knowledge_points"]],
+        },
+        "diagnosis": {
+            "summary": str(diagnosis.get("summary") or ""),
+            "insufficient_data": insufficient,
+            "confidence": _confidence_value(diagnosis.get("confidence")),
+            "weak_knowledge_points": normalized_rows,
+            "prerequisite_gaps": normalized_gaps,
+            "error_patterns": [
+                item for item in (diagnosis.get("error_patterns") or []) if isinstance(item, dict)
+            ],
+            "recommended_stage": recommended_stage,
+            "recommended_stage_name": DIAGNOSIS_STAGES[recommended_stage],
+            "recommended_difficulty": difficulty,
+            "training_goal": str(diagnosis.get("training_goal") or ""),
+            "suggestions": [
+                str(item) for item in (diagnosis.get("suggestions") or []) if str(item).strip()
+            ],
+            "warnings": warnings,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stage 4: recommendation feedback (reuse sessions + attempts)
+# ---------------------------------------------------------------------------
+
+
+async def _latest_session_results(
+    db: AsyncSession, *, session_id: int, student_id: int
+) -> dict[int, dict[str, Any]]:
+    rows = (
+        await db.execute(
+            select(LearningAttempt)
+            .where(
+                LearningAttempt.session_id == session_id,
+                LearningAttempt.student_id == student_id,
+            )
+            .order_by(
+                LearningAttempt.question_id,
+                LearningAttempt.answered_at.desc(),
+                LearningAttempt.id.desc(),
+            )
+        )
+    ).scalars().all()
+    latest: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        latest.setdefault(
+            row.question_id,
+            {
+                "question_id": row.question_id,
+                "result": row.result,
+                "answered_at": row.answered_at.isoformat() if row.answered_at else None,
+                "error_reasons": row.error_reasons or [],
+                "note": row.note,
+            },
+        )
+    return latest
+
+
+async def session_feedback(
+    db: AsyncSession, *, subject_id: int, session_id: int
+) -> dict[str, Any]:
+    session = await get_session(db, subject_id=subject_id, session_id=session_id)
+    latest = await _latest_session_results(
+        db, session_id=session_id, student_id=session["student_id"]
+    )
+    items = []
+    counts = {"correct": 0, "wrong": 0, "partial": 0}
+    for item in session["items"]:
+        result = latest.get(item["question_id"])
+        if result:
+            counts[result["result"]] += 1
+        items.append(
+            {
+                "question_id": item["question_id"],
+                "sequence": item["sequence"],
+                "stage": item["stage"],
+                "q_type": item["q_type"],
+                "difficulty": item["difficulty"],
+                "status": item["status"],
+                "reason": item["reason"],
+                "completed": result is not None,
+                "result": result,
+            }
+        )
+    config = await get_config(db)
+    completed = sum(1 for item in items if item["completed"])
+    weight = float(config["partial_weight"])
+    accuracy = (
+        (counts["correct"] + counts["partial"] * weight) / completed
+        if completed
+        else None
+    )
+    return {
+        "session": {
+            "id": session["id"],
+            "student_id": session["student_id"],
+            "mode": session["mode"],
+            "stage": session["stage"],
+            "stage_name": STAGE_NAMES.get(session["stage"]) if session["stage"] else None,
+            "status": session["status"],
+            "title": session["title"],
+            "created_at": session["created_at"],
+        },
+        "summary": {
+            "total": len(items),
+            "completed": completed,
+            "completion_rate": round(completed / len(items), 4) if items else 0.0,
+            "correct": counts["correct"],
+            "wrong": counts["wrong"],
+            "partial": counts["partial"],
+            "accuracy": round(accuracy, 4) if accuracy is not None else None,
+            "partial_weight": weight,
+        },
+        "items": items,
+    }
+
+
+async def recommendation_feedback(
+    db: AsyncSession, *, subject_id: int, student_id: int, days: int = 30
+) -> dict[str, Any]:
+    await get_student(db, subject_id=subject_id, student_id=student_id)
+    cutoff = _now() - timedelta(days=max(1, min(int(days), 365)))
+    sessions = (
+        await db.execute(
+            select(LearningSession)
+            .where(
+                LearningSession.subject_id == subject_id,
+                LearningSession.student_id == student_id,
+                LearningSession.created_at >= cutoff,
+            )
+            .order_by(LearningSession.created_at.desc(), LearningSession.id.desc())
+        )
+    ).scalars().all()
+    session_rows = []
+    total = completed = 0
+    counts = {"correct": 0, "wrong": 0, "partial": 0}
+    for session in sessions:
+        feedback = await session_feedback(db, subject_id=subject_id, session_id=session.id)
+        summary = feedback["summary"]
+        total += summary["total"]
+        completed += summary["completed"]
+        for key in counts:
+            counts[key] += summary[key]
+        session_rows.append(
+            {
+                "id": session.id,
+                "mode": session.mode,
+                "stage": session.stage,
+                "stage_name": STAGE_NAMES.get(session.stage) if session.stage else None,
+                "status": session.status,
+                "title": session.title,
+                "created_at": session.created_at.isoformat() if session.created_at else None,
+                **summary,
+            }
+        )
+    config = await get_config(db)
+    weight = float(config["partial_weight"])
+    accuracy = (
+        (counts["correct"] + counts["partial"] * weight) / completed
+        if completed
+        else None
+    )
+    mastery = await compute_mastery(db, subject_id=subject_id, student_id=student_id, config=config)
+    improved = [
+        item
+        for item in mastery["knowledge_points"]
+        if item["trend"] == "improving" and item["recent_attempts"] >= MIN_VALID_ATTEMPTS
+    ]
+    risk = [
+        item
+        for item in mastery["knowledge_points"]
+        if item["risk"] or item["trend"] == "declining"
+    ]
+    repeated_unmastered = [
+        item
+        for item in mastery["knowledge_points"]
+        if item["status"] in {"weak", "learning"}
+        and item["recent_attempts"] >= 2
+        and item["trend"] != "improving"
+    ]
+    return {
+        "student_id": student_id,
+        "days": int(days),
+        "overall": {
+            "sessions": len(sessions),
+            "recommended_questions": total,
+            "completed_questions": completed,
+            "completion_rate": round(completed / total, 4) if total else 0.0,
+            "correct": counts["correct"],
+            "wrong": counts["wrong"],
+            "partial": counts["partial"],
+            "accuracy": round(accuracy, 4) if accuracy is not None else None,
+            "partial_weight": weight,
+        },
+        "sessions": session_rows,
+        "improved_knowledge_points": improved,
+        "risk_knowledge_points": risk,
+        "repeated_unmastered_knowledge_points": repeated_unmastered,
     }
