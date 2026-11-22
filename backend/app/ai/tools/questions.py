@@ -465,6 +465,7 @@ async def _build_question_create(
         knowledge_point_ids=data.get("knowledge_point_ids", []),
         tag_ids=tag_ids,
         parent_id=parent_id,
+        needs_review=bool(v2_fields.get("needs_review")),
     )
 
 

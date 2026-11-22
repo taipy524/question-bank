@@ -21,7 +21,7 @@ from typing import Any, Optional
 from app.services.question_content_converter import (
     convert_answer,
     make_option_id,
-    markdown_to_rich_doc,
+    markdown_to_rich_doc_with_review,
 )
 
 __all__ = ["LegacyQuestionError", "adapt_legacy_question"]
@@ -43,11 +43,15 @@ def _q_type_value(q_type: Any) -> str:
     return getattr(q_type, "value", q_type)
 
 
-def _normalize_legacy_options(raw_options: Any) -> list[dict[str, Any]]:
-    """把旧 options 归一为 [{id, label, content: RichDoc}],label 缺失时按序补 A/B/C…。"""
+def _normalize_legacy_options(raw_options: Any) -> tuple[list[dict[str, Any]], bool]:
+    """把旧 options 归一为 [{id, label, content: RichDoc}],label 缺失时按序补 A/B/C…。
+
+    返回 ``(options, needs_review)``；后者聚合选项正文的公式复核信号。
+    """
     if not isinstance(raw_options, list):
-        return []
+        return [], False
     out: list[dict[str, Any]] = []
+    needs_review = False
     for index, opt in enumerate(raw_options):
         label = ""
         content_md = ""
@@ -67,14 +71,16 @@ def _normalize_legacy_options(raw_options: Any) -> list[dict[str, Any]]:
                 content_md = text
         if not label:
             label = chr(ord("A") + index)
+        content, content_review = markdown_to_rich_doc_with_review(content_md)
+        needs_review = needs_review or content_review
         out.append(
             {
                 "id": make_option_id(index, label, content_md),
                 "label": label,
-                "content": markdown_to_rich_doc(content_md),
+                "content": content,
             }
         )
-    return out
+    return out, needs_review
 
 
 def adapt_legacy_question(
@@ -97,37 +103,70 @@ def adapt_legacy_question(
     qt = _q_type_value(q_type)
     status_value = _q_type_value(status)
 
-    content_doc = markdown_to_rich_doc(None if content is None else str(content))
+    review_fields: list[str] = []
+    content_doc, content_review = markdown_to_rich_doc_with_review(
+        None if content is None else str(content)
+    )
+    if content_review:
+        review_fields.append("content")
     if content_doc is None:
         raise LegacyQuestionError("题干为空,无法导入")
 
     v2_options = None
     if qt in _CHOICE_TYPES:
-        v2_options = _normalize_legacy_options(options) or None
+        v2_options, options_review = _normalize_legacy_options(options)
+        v2_options = v2_options or None
+        if options_review:
+            review_fields.append("options")
 
     answer_spec: Optional[dict[str, Any]] = None
     answer_present = answer is not None and (
         not isinstance(answer, str) or bool(answer.strip())
     )
     if answer_present:
-        spec, needs_review = convert_answer(qt, answer, v2_options or [])
-        if needs_review:
+        spec, answer_review = convert_answer(qt, answer, v2_options or [])
+        if spec is None or spec.get("kind") == "legacy_unresolved":
             raw = "" if answer is None else str(answer)
             raise LegacyQuestionError(
                 f"{qt} 答案无法解析为 v2(原文: {raw[:80]!r}),需人工复核",
                 warnings=[f"answer_unresolved:{qt}"],
             )
+        if answer_review:
+            review_fields.append("answer")
         answer_spec = spec
     elif status_value in {"pending", "published"}:
         # 答案缺失不阻断导入;完整性交给消费端(发布/组卷/导出)校验。
         status_value = "draft"
 
+    thinking_doc, thinking_review = markdown_to_rich_doc_with_review(
+        None if thinking is None else str(thinking)
+    )
+    analysis_doc, analysis_review = markdown_to_rich_doc_with_review(
+        None if analysis is None else str(analysis)
+    )
+    summary_doc, summary_review = markdown_to_rich_doc_with_review(
+        None if summary is None else str(summary)
+    )
+    for name, flag in (
+        ("thinking", thinking_review),
+        ("analysis", analysis_review),
+        ("summary", summary_review),
+    ):
+        if flag:
+            review_fields.append(name)
+
+    warnings: list[str] = []
+    if review_fields:
+        warnings.append("formula_or_content_needs_review:" + ",".join(review_fields))
+
     return {
         "content": content_doc,
         "options": v2_options,
         "answer": answer_spec,
-        "thinking": markdown_to_rich_doc(None if thinking is None else str(thinking)),
-        "analysis": markdown_to_rich_doc(None if analysis is None else str(analysis)),
-        "summary": markdown_to_rich_doc(None if summary is None else str(summary)),
+        "thinking": thinking_doc,
+        "analysis": analysis_doc,
+        "summary": summary_doc,
         "status": status_value,
+        "needs_review": bool(review_fields),
+        "warnings": warnings,
     }

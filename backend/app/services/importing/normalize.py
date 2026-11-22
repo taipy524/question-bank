@@ -107,6 +107,11 @@ class QuestionImporter:
                 logger.warning("import: skip un-adaptable question #%d: %s", index, adapt_err)
                 continue
 
+            needs_review = bool(v2_fields.pop("needs_review", False))
+            adapt_warnings = v2_fields.pop("warnings", []) or []
+            if adapt_warnings:
+                report.warnings.extend(f"question[{index}]: {w}" for w in adapt_warnings)
+
             subject_id = raw.get("subject_id") or defaults.subject_id
             source = raw.get("source") or defaults.source
 
@@ -126,6 +131,7 @@ class QuestionImporter:
                     tag_ids=raw.get("tag_ids") or [],
                     ai_suggested_tags=_resolve_ai_tags(raw),
                     source=source,
+                    needs_review=needs_review,
                 )
                 question = await question_service.create_question(
                     db=db,

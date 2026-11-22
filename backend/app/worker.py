@@ -97,6 +97,7 @@ async def process_task(db: AsyncSession, task: ImportTask):
                 "failed": report.failed_count,
                 "proc_task_id": result.get("task_id"),
                 "engine": parse_meta.get("engine", "legacy"),
+                "import_warnings": report.warnings,
             }
             if parse_meta.get("engine") == "mineru":
                 summary["mineru_tier"] = parse_meta.get("tier")

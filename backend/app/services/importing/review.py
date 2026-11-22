@@ -107,6 +107,7 @@ def extracted_to_v2_review(
                 continue
             warnings += list(exc.warnings) or [str(exc)]
 
+        warnings += list(v2.get("warnings") or [])
         out.append(
             {
                 "q_type": q_type.value,
@@ -122,6 +123,7 @@ def extracted_to_v2_review(
                 "subject_id": raw.get("subject_id") or subject_id,
                 "ai_suggested_tags": _build_ai_tags(raw),
                 "warnings": warnings,
+                "needs_review": bool(v2.get("needs_review")),
                 # 与 outline 的 question_ref 对齐;材料题的父子关系也由临时 id 承载。
                 "temp_id": raw.get("id"),
                 "parent_temp_id": raw.get("parent_id"),

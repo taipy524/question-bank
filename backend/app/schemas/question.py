@@ -8,6 +8,7 @@ from app.services.question_content import (
     validate_question_domain,
     validate_rich_doc,
 )
+from app.services.rich_doc_latex import validate_rich_doc_fields
 from .tag import Tag
 from .knowledge_point import KnowledgePoint
 from .user import User
@@ -147,6 +148,8 @@ class QuestionCreate(QuestionBase):
     ai_suggested_tags: Optional[Dict[str, List[str]]] = None
     children: Optional[List['QuestionCreate']] = None
     temp_id: Optional[str] = None
+    # 公式/富文本结构异常时由导入校验置 True；不改变既有 API 语义。
+    needs_review: bool = False
 
     # parent_id 允许创建/导入期传入字符串 UUID(占位),CRUD 再落地为真实 id。
     parent_id: Optional[Any] = None
@@ -163,6 +166,18 @@ class QuestionCreate(QuestionBase):
             answer=_answer_to_dict(self.answer),
             partial=False,
         )
+        validation = validate_rich_doc_fields(
+            {
+                "content": self.content,
+                "options": _options_to_dicts(self.options),
+                "answer": _answer_to_dict(self.answer),
+                "thinking": self.thinking,
+                "analysis": self.analysis,
+                "summary": self.summary,
+            }
+        )
+        if validation.needs_review:
+            self.needs_review = True
         return self
 
 
@@ -302,3 +317,4 @@ class LegacyBatchResult(BaseModel):
     import_task_id: Optional[int] = None
     created: List[Question] = []
     failed: List[LegacyBatchError] = []
+    warnings: List[str] = []

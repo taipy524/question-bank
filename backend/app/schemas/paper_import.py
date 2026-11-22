@@ -72,6 +72,7 @@ class PaperImportPreviewResponse(BaseModel):
     importable_count: int
     skipped: List[SkippedQuestionRead] = Field(default_factory=list)
     degraded: List[DegradedItemRead] = Field(default_factory=list)
+    warnings: List[str] = Field(default_factory=list)
     blocking_reason: Optional[str] = None
 
 
@@ -103,6 +104,7 @@ class PaperImportCommitResponse(BaseModel):
     created_question_ids: List[int] = Field(default_factory=list)
     skipped: List[SkippedQuestionRead] = Field(default_factory=list)
     degraded: List[DegradedItemRead] = Field(default_factory=list)
+    warnings: List[str] = Field(default_factory=list)
     composition_id: Optional[int] = None
     composition_title: Optional[str] = None
     temp_id_map: Dict[str, int] = Field(default_factory=dict)

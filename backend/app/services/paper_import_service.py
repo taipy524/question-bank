@@ -67,6 +67,7 @@ class PaperImportPreview:
     importable_count: int = 0
     skipped: List[SkippedQuestion] = field(default_factory=list)
     degraded: List[DegradedItem] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
     blocking_reason: Optional[str] = None
 
     @property
@@ -80,6 +81,7 @@ class PaperImportResult:
     created_questions: List[Question] = field(default_factory=list)
     skipped: List[SkippedQuestion] = field(default_factory=list)
     degraded: List[DegradedItem] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
     composition_id: Optional[int] = None
     composition_title: Optional[str] = None
     temp_id_map: Dict[str, int] = field(default_factory=dict)
@@ -149,7 +151,7 @@ async def preview_paper_import(
 
     for index, raw in enumerate(questions):
         try:
-            _build_question_create(
+            question_in = _build_question_create(
                 raw, subject_id=raw.get("subject_id"), default_status=QuestionStatus.DRAFT, source=None
             )
         except (ValidationError, ValueError) as exc:
@@ -158,6 +160,10 @@ async def preview_paper_import(
             )
             continue
         preview.importable_count += 1
+        if question_in.needs_review:
+            preview.warnings.append(
+                f"question[{raw.get('temp_id') or index}]: 公式或富文本结构需人工复核"
+            )
 
     if scope_type is ScopeType.SHARED and _has_private_question(questions):
         preview.blocking_reason = (
@@ -368,6 +374,11 @@ async def commit_paper_import(
         degraded=_collect_degraded(outline),
         temp_id_map=temp_id_map,
     )
+    result.warnings = [
+        f"question[{q.id}]: 公式或富文本结构需人工复核"
+        for q in created
+        if getattr(q, "needs_review", False)
+    ]
 
     if not save_as_composition:
         return result

@@ -43,6 +43,7 @@ from lxml import html as lxml_html
 from pydantic import SecretStr
 
 from app.core.config import settings
+from app.services.latex_delimiters import normalize_latex_delimiters
 from app.services.importing.ingest import _rewrite_markdown_images, _safe_extract_zip
 
 logger = logging.getLogger(__name__)
@@ -684,24 +685,10 @@ def _strip_residual_html(markdown: str, warnings: list[str]) -> str:
     return result
 
 
-_LATEX_BLOCK_RE = re.compile(r"\\\[(.+?)\\\]", re.DOTALL)
-_LATEX_INLINE_RE = re.compile(r"\\\((.+?)\\\)", re.DOTALL)
-_FENCE_RE = re.compile(r"(```.*?```)", re.DOTALL)
-
-
 def _normalize_latex_delimiters(markdown: str) -> str:
-    r"""``\(..\)`` → ``$..$``、``\[..\]`` → ``$$..$$``;跳过代码围栏,不动 ``$..$``。"""
-    parts = _FENCE_RE.split(markdown)
-    for index in range(0, len(parts), 2):
-        segment = parts[index]
-        segment = _LATEX_BLOCK_RE.sub(
-            lambda match: "$$" + match.group(1).strip() + "$$", segment
-        )
-        segment = _LATEX_INLINE_RE.sub(
-            lambda match: "$" + match.group(1).strip() + "$", segment
-        )
-        parts[index] = segment
-    return "".join(parts)
+    """MinerU markdown 的 LaTeX 定界符归一化（共享实现）。"""
+    normalized, _ = normalize_latex_delimiters(markdown)
+    return normalized
 
 
 # --------------------------------------------------------------------------- #

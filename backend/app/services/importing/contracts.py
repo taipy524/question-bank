@@ -122,6 +122,8 @@ class NormalizeReport:
 
     created: List[Any] = field(default_factory=list)   # list[models.Question]
     failed: List[FailedItem] = field(default_factory=list)
+    # 可诊断 warning（例如：公式转换不完整、内容需人工复核）。
+    warnings: List[str] = field(default_factory=list)
 
     @property
     def saved_count(self) -> int:

@@ -86,6 +86,7 @@ class PreviewPaperImport(Capability[PaperImportPreviewInput, PaperImportPreviewR
             importable_count=preview.importable_count,
             skipped=[vars(s) for s in preview.skipped],
             degraded=[vars(d) for d in preview.degraded],
+            warnings=preview.warnings,
             blocking_reason=preview.blocking_reason,
         )
 
@@ -140,6 +141,7 @@ class CommitPaperImport(Capability[PaperImportCommitInput, PaperImportCommitResp
             created_question_ids=[q.id for q in result.created_questions],
             skipped=[vars(s) for s in result.skipped],
             degraded=[vars(d) for d in result.degraded],
+            warnings=result.warnings,
             composition_id=result.composition_id,
             composition_title=result.composition_title,
             temp_id_map=result.temp_id_map,

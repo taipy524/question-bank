@@ -28,6 +28,9 @@ from markdown_it.tree import SyntaxTreeNode
 from mdit_py_plugins.attrs import attrs_plugin
 from mdit_py_plugins.dollarmath import dollarmath_plugin
 
+from app.services.latex_delimiters import normalize_latex_delimiters
+from app.services.rich_doc_latex import promote_parenthesized_latex, validate_rich_doc
+
 # RichDoc / 节点的宽松别名(全部是可 JSON 序列化的原生 dict/list)。
 Mark = dict[str, Any]
 Node = dict[str, Any]
@@ -81,8 +84,9 @@ def markdown_to_rich_doc_with_review(md: Optional[str]) -> tuple[RichDoc, bool]:
         return None, False
 
     needs_review = [False]
+    normalized_md, delimiter_report = normalize_latex_delimiters(md)
     try:
-        normalized_md = _DETACHED_IMAGE_SIZE_RE.sub(r"\1\2", md)
+        normalized_md = _DETACHED_IMAGE_SIZE_RE.sub(r"\1\2", normalized_md)
         tokens = _MD_PARSER.parse(normalized_md)
         root = SyntaxTreeNode(tokens)
 
@@ -94,7 +98,17 @@ def markdown_to_rich_doc_with_review(md: Optional[str]) -> tuple[RichDoc, bool]:
 
     if not content:
         return {"type": "doc", "content": [_paragraph([_text(md)])]}, True
-    return {"type": "doc", "content": content}, needs_review[0]
+
+    doc: RichDoc = {"type": "doc", "content": content}
+    doc, promotion_report = promote_parenthesized_latex(doc)
+    validation = validate_rich_doc(doc)
+    if (
+        delimiter_report.has_issues
+        or promotion_report.has_issues
+        or validation.needs_review
+    ):
+        needs_review[0] = True
+    return doc, needs_review[0]
 
 
 def _convert_block(node: SyntaxTreeNode, needs_review: list[bool]) -> list[Node]:

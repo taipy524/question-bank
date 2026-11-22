@@ -160,6 +160,7 @@ async def create_questions_batch_legacy(
             schemas.LegacyBatchError(index=f.index, message=f.message)
             for f in report.failed
         ],
+        warnings=report.warnings,
     )
 
 @router.get("/{id}", response_model=schemas.Question)

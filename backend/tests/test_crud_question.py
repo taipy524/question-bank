@@ -335,3 +335,17 @@ async def test_content_revision_exposed_in_read_schema(db_session):
     schema = QuestionSchema.model_validate(updated)
     assert schema.content_revision == 2
 
+
+
+async def test_create_persists_needs_review_for_raw_latex(db_session):
+    subject, _, _ = await _seed_taxonomy(db_session)
+    question_in = QuestionCreate(
+        content=doc(r"(\sqrt{3})"),
+        q_type=QuestionType.FREE_RESPONSE,
+        status=QuestionStatus.DRAFT,
+        subject_id=subject.id,
+    )
+    assert question_in.needs_review is True
+
+    created = await crud_question.create_with_tags(db_session, obj_in=question_in)
+    assert created.needs_review is True
