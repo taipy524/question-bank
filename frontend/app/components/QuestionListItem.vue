@@ -18,6 +18,7 @@ import CompositionQuickAdd from './CompositionQuickAdd.vue'
 import { useQuestionBasket } from '@/composables/useQuestionBasket'
 import type { Question as DbQuestion, KnowledgePoint, OptionSpec } from '@/types'
 import type { ImportDraft } from '@/lib/questionModel'
+import { filterImportWarnings } from '@/lib/importWarnings'
 import { toast } from 'vue-sonner'
 
 // Support both import drafts (v2, not yet persisted) and database questions
@@ -100,8 +101,7 @@ const typeColor = computed(() => {
 
 const warnings = computed<string[]>(() => {
   if (props.mode !== 'import') return []
-  const w = (props.item as ImportDraft).warnings
-  return Array.isArray(w) ? w : []
+  return filterImportWarnings((props.item as ImportDraft).warnings)
 })
 
 const difficultyLabel = computed(() => {

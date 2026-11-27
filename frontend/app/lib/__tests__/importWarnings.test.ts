@@ -1,5 +1,38 @@
 import { describe, it, expect } from 'vitest'
-import { describeParseWarnings } from '@/lib/importWarnings'
+import { describeParseWarnings, filterImportWarnings } from '@/lib/importWarnings'
+
+describe('filterImportWarnings', () => {
+    it('只过滤两类公式图片未恢复提示，保留其他告警', () => {
+        const out = filterImportWarnings([
+            'formula_image_unrecovered:image81.wmf',
+            'svgformula_image_unrecovered:image282.wmf',
+            'formula_ocr_failed:not_formula:image1.wmf',
+            'wmf_emf_display_convert_failed:image3.wmf',
+            'image_placeholder_unused:2',
+            'custom_warning',
+        ])
+        expect(out).toEqual([
+            'formula_ocr_failed:not_formula:image1.wmf',
+            'wmf_emf_display_convert_failed:image3.wmf',
+            'image_placeholder_unused:2',
+            'custom_warning',
+        ])
+    })
+
+    it('不会误过滤相近但不匹配的前缀，并去重', () => {
+        const out = filterImportWarnings([
+            'formula_image_unrecovered_extra:image1.wmf',
+            'svgformula_image_unrecovered_extra:image2.wmf',
+            'keep:me',
+            'keep:me',
+        ])
+        expect(out).toEqual([
+            'formula_image_unrecovered_extra:image1.wmf',
+            'svgformula_image_unrecovered_extra:image2.wmf',
+            'keep:me',
+        ])
+    })
+})
 
 describe('describeParseWarnings', () => {
     it('把缺图与候选告警翻成可读文本', () => {
@@ -38,5 +71,13 @@ describe('describeParseWarnings', () => {
         ])
         expect(describeParseWarnings(undefined)).toEqual([])
         expect(describeParseWarnings('x')).toEqual([])
+    })
+
+    it('解析提示中的两类公式技术告警也不展示', () => {
+        expect(describeParseWarnings([
+            'formula_image_unrecovered:image81.wmf',
+            'svgformula_image_unrecovered:image282.wmf',
+            'something_new:1',
+        ])).toEqual(['something_new:1'])
     })
 })

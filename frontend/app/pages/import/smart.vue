@@ -34,7 +34,7 @@ import { toast } from 'vue-sonner'
 import { zipFolder } from '@/lib/zipFolder'
 import type { CompositionFolder, CompositionScope, KnowledgePoint, Subject } from '@/types'
 import { buildFolderTree } from '@/lib/compositions'
-import { describeParseWarnings } from '@/lib/importWarnings'
+import { describeParseWarnings, filterImportWarnings } from '@/lib/importWarnings'
 import {
     buildSubmitOutline,
     hasPaperStructure,
@@ -113,14 +113,15 @@ const folderOptions = computed(() => {
 const hasStructure = computed(() => hasPaperStructure(paper.value))
 
 // 审核页告警汇总：统计存在解析告警的题目数，供顶部提示与"仅看告警项"筛选使用。
-const warningCount = computed(() => importList.value.filter((i) => i.warnings?.length).length)
+const hasVisibleWarnings = (item: ImportDraft) => filterImportWarnings(item.warnings).length > 0
+const warningCount = computed(() => importList.value.filter(hasVisibleWarnings).length)
 const selectedCount = computed(() => importList.value.filter((item) => item.selected).length)
 const onlyWarnings = ref(false)
 const visibleImportList = computed(() => {
     if (!onlyWarnings.value) return importList.value.map((item, index) => ({ item, index }))
     return importList.value
         .map((item, index) => ({ item, index }))
-        .filter(({ item }) => item.warnings?.length)
+        .filter(({ item }) => hasVisibleWarnings(item))
 })
 
 // Global Settings

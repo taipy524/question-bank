@@ -7,6 +7,35 @@
  * - 这里只做展示,不改变任何图片归属或导入行为。
  */
 
+/**
+ * 这两类是公式图片仍以图片形式保留时的技术性诊断，不应出现在用户审核界面。
+ * 保留在后端 warnings / 日志中，前端只负责过滤展示。
+ */
+export const HIDDEN_IMPORT_WARNING_PREFIXES = [
+    'formula_image_unrecovered:',
+    'svgformula_image_unrecovered:',
+] as const
+
+export function isHiddenImportWarning(value: unknown): boolean {
+    const code = String(value ?? '').trim()
+    return HIDDEN_IMPORT_WARNING_PREFIXES.some(prefix => code.startsWith(prefix))
+}
+
+/** 过滤技术性公式图片提示，保留其他所有告警；非数组输入返回空数组。 */
+export function filterImportWarnings(warnings: unknown): string[] {
+    if (!Array.isArray(warnings)) return []
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const raw of warnings) {
+        const code = String(raw ?? '').trim()
+        if (!code || isHiddenImportWarning(code)) continue
+        if (seen.has(code)) continue
+        seen.add(code)
+        out.push(code)
+    }
+    return out
+}
+
 const UNRESOLVED_REASONS: Record<string, string> = {
     answer_region: '位于答案区',
     no_figure_reference: '题干没有“如图”等图片引用',
@@ -57,7 +86,7 @@ export function describeParseWarnings(warnings: unknown): string[] {
     const out: string[] = []
     for (const raw of warnings) {
         const code = String(raw ?? '').trim()
-        if (!code) continue
+        if (!code || isHiddenImportWarning(code)) continue
         const text = describeOne(code) ?? code
         if (seen.has(text)) continue
         seen.add(text)
